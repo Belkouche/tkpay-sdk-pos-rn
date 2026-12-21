@@ -21,16 +21,51 @@ export enum ProtocolVersion {
  * SDK Configuration
  */
 export interface NapsConfig {
-  /** Terminal IP address */
-  host: string;
+  /**
+   * Link to the terminal (default: `'tcp'`).
+   * - `'tcp'`: Wi‑Fi, to `host`:`port`. Android and iOS.
+   * - `'usb'`: USB cable (USB host / OTG). **Android only.** Sunmi P2 or Ingenico Lane3600.
+   */
+  transport?: 'tcp' | 'usb';
+  /** Terminal IP address (required with `transport: 'tcp'`) */
+  host?: string;
   /** Terminal port (default: 4444) */
   port?: number;
+  /**
+   * USB only: the terminal on the cable (default: `'auto'`). It sets how requests are framed: a
+   * `!` ends every request to an Ingenico, and may crash the payment app of a Sunmi.
+   * `'auto'` identifies it from the USB devices when the port opens: vendor id 0x0B00 is an
+   * Ingenico; manufacturer "SUNMI" or vendor id 0x05C6 a Sunmi. With both plugged in it fails
+   * and sends nothing. Set it when the device has another Qualcomm (0x05C6) USB device.
+   */
+  usbDevice?: UsbTerminal;
+  /** USB only: the Android USB device name (e.g. `/dev/bus/usb/001/002`); found automatically when omitted. */
+  usbDeviceName?: string;
+  /** USB only: baud rate (default: 115200) */
+  baudRate?: number;
   /** Request timeout in milliseconds (default: 120000) */
   timeout?: number;
   /** Confirmation timeout in milliseconds (default: 40000) */
   confirmationTimeout?: number;
   /** NAPS M2M protocol version (default: ProtocolVersion.V2) */
   protocolVersion?: ProtocolVersion;
+}
+
+/** USB terminal selection: identified automatically, or forced. */
+export type UsbTerminal = 'auto' | 'ingenico' | 'sunmi';
+
+/** A USB device seen by Android (`NapsPayClient.listUsbDevices()`). */
+export interface UsbDeviceInfo {
+  /** Android device name, e.g. `/dev/bus/usb/001/002` */
+  deviceName: string;
+  /** USB vendor id, 4 lowercase hex digits (e.g. `0b00`) */
+  vendorId: string;
+  /** USB product id, 4 lowercase hex digits */
+  productId: string;
+  /** Manufacturer string, when Android exposes it */
+  manufacturer?: string;
+  /** True when the device has a CDC (serial) interface */
+  cdc: boolean;
 }
 
 /**
