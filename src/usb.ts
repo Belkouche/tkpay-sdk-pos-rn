@@ -160,6 +160,7 @@ export class UsbLink implements TerminalLink {
   }
 
   close(): void {
+    this.target = undefined;
     if (!this.open) return;
     this.open = false;
     Promise.resolve(this.native().usbClose()).catch(() => {});
@@ -189,8 +190,10 @@ export class UsbLink implements TerminalLink {
       return reply;
     } catch (error) {
       // The native module closed the port: a late reply must not be read as the answer to the
-      // next request. The next call reopens it (and waits again for the terminal).
+      // next request. The next call reopens it (and waits again for the terminal), after listing
+      // the devices again: Android gives a replugged device a new name.
       this.open = false;
+      this.target = undefined;
       throw error;
     }
   }

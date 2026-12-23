@@ -189,3 +189,14 @@ test('tcp still requires a host; USB on a platform without it fails clearly', as
     fakeNative.usbListDevices = saved;
   }
 });
+
+test('after an error the devices are listed again (a replugged device gets a new name)', async () => {
+  reset();
+  devices = [lane];
+  replies = [Object.assign(new Error('USB device not found'), { code: 'CONNECTION_ERROR' }), buildField('001', '108') + buildField('013', '000')];
+  const client = usbClient();
+  assert.equal((await client.printDuplicate('01', '00001')).success, false);
+  devices = [{ ...lane, deviceName: '/dev/bus/usb/001/009' }];
+  assert.equal((await client.printDuplicate('01', '00001')).success, true);
+  assert.equal(calls.filter((c) => c.fn === 'usbOpen').at(-1).name, '/dev/bus/usb/001/009');
+});
