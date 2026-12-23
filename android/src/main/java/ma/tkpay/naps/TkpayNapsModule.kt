@@ -2,6 +2,8 @@ package ma.tkpay.naps
 
 import com.facebook.react.bridge.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
@@ -17,6 +19,8 @@ class TkpayNapsModule(reactContext: ReactApplicationContext) :
     private var activeSocket: Socket? = null
     private var outputStream: OutputStream? = null
     private var inputStream: InputStream? = null
+    private val usb by lazy { UsbSerial(reactApplicationContext) }
+    private val usbLock = Mutex()
 
     override fun getName(): String = "TkpayNaps"
 
@@ -24,6 +28,95 @@ class TkpayNapsModule(reactContext: ReactApplicationContext) :
         super.invalidate()
         scope.cancel()
         closeConnection()
+        usb.close()
+    }
+
+    /** USB devices Android sees: deviceName, vendorId, productId (hex), manufacturer, cdc. */
+    @ReactMethod
+    fun usbListDevices(promise: Promise) {
+        scope.launch {
+            try {
+                val list = Arguments.createArray()
+                for (d in usb.list()) {
+                    val m = Arguments.createMap()
+                    m.putString("deviceName", d["deviceName"] as String)
+                    m.putString("vendorId", d["vendorId"] as String)
+                    m.putString("productId", d["productId"] as String)
+                    (d["manufacturer"] as String?)?.let { m.putString("manufacturer", it) }
+                    m.putBoolean("cdc", d["cdc"] as Boolean)
+                    list.pushMap(m)
+                }
+                promise.resolve(list)
+            } catch (e: Exception) {
+                promise.reject(usbErrorCode(e), e.message, e)
+            }
+        }
+    }
+
+    /** Opens the USB serial port (asks the user for the USB permission the first time). */
+    @ReactMethod
+    fun usbOpen(deviceName: String, baudRate: Int, promise: Promise) {
+        scope.launch {
+            usbLock.withLock {
+                try {
+                    usb.open(deviceName, baudRate)
+                    promise.resolve(null)
+                } catch (e: Exception) {
+                    usb.close()
+                    promise.reject(usbErrorCode(e), e.message, e)
+                }
+            }
+        }
+    }
+
+    /**
+     * Writes [frame] (nothing if empty) and reads one reply on the open USB port. Same reply
+     * rules as TCP (TlvFraming, 1 s silence, 64 KB cap, terminator stripped, card numbers
+     * masked). [byteLengths] (Ingenico): the terminal counts lengths in UTF-8 bytes, so the reply
+     * is read one character per byte and its lengths converted to characters. Otherwise (Sunmi)
+     * it is read as UTF-8. On any error the port is closed, so a late reply is never read as the
+     * answer to the next request.
+     */
+    @ReactMethod
+    fun usbSendReceive(frame: String, timeout: Int, byteLengths: Boolean, promise: Promise) {
+        scope.launch {
+            usbLock.withLock {
+                try {
+                    if (!usb.isOpen()) throw IllegalStateException("USB port not open")
+                    if (frame.isNotEmpty()) usb.write(frame.toByteArray(Charsets.UTF_8))
+                    val charset = if (byteLengths) Charsets.ISO_8859_1 else Charsets.UTF_8
+                    val bytes = usb.read(timeout, TlvFraming.MAX_RESPONSE_BYTES) {
+                        TlvFraming.isReplyEnd(it, it.size, charset)
+                    }
+                    val complete = TlvFraming.isReplyEnd(bytes, bytes.size, charset)
+                    var reply = String(bytes, charset)
+                    // Strip the terminator of a complete reply; after a silence the last '?' may be the DP's own
+                    if (complete) reply = reply.dropLast(1)
+                    if (byteLengths) reply = TlvFraming.byteLengthsToCharLengths(reply)
+                    promise.resolve(PanMasker.maskReply(reply))
+                } catch (e: Exception) {
+                    usb.close()
+                    promise.reject(usbErrorCode(e), e.message, e)
+                }
+            }
+        }
+    }
+
+    @ReactMethod
+    fun usbClose(promise: Promise) {
+        scope.launch {
+            usbLock.withLock {
+                usb.close()
+                promise.resolve(null)
+            }
+        }
+    }
+
+    private fun usbErrorCode(e: Exception) = when (e) {
+        is UsbTimeoutException -> "TIMEOUT"
+        is SecurityException -> "USB_PERMISSION_DENIED"
+        is InvalidResponseException -> "INVALID_RESPONSE"
+        else -> "CONNECTION_ERROR"
     }
 
     /**

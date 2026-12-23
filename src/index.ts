@@ -7,6 +7,14 @@
 // Export main client
 export { NapsPayClient, maskCardNumber } from './NapsPayClient';
 
+// USB (Android): terminal identification, pure
+export {
+  resolveUsbTarget,
+  INGENICO_VENDOR_ID,
+  SUNMI_VENDOR_ID,
+  type IdentifiedTerminal,
+} from './usb';
+
 // Export types
 export {
   type NapsConfig,
@@ -19,6 +27,8 @@ export {
   type ResetResult,
   type ReferencingResult,
   type TotalsResult,
+  type UsbDeviceInfo,
+  type UsbTerminal,
   type Receipt,
   type ReceiptLine,
   ReceiptType,

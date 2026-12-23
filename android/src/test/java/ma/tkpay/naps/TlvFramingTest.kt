@@ -125,4 +125,29 @@ class TlvFramingTest {
             PanMasker.maskReply(bad)
         }
     }
+
+    @Test
+    fun byteLengthsAreRewrittenAsCharacterLengths() {
+        // "Copie Commerçé" is 14 characters but 16 UTF-8 bytes; the Lane3600 declares 016.
+        val dp = "*030002" + "01" + "033016" + "Copie Commerçé" + "*030002" + "02" + "033004" + "NEXT" + "?"
+        val dpBytes = dp.toByteArray(Charsets.UTF_8).size
+        val bytes = ("001003108" + "010" + dpBytes.toString().padStart(3, '0') + dp + "013003000")
+            .toByteArray(Charsets.UTF_8)
+        val converted = TlvFraming.byteLengthsToCharLengths(String(bytes, Charsets.ISO_8859_1))
+        val expectedDp = "*030002" + "01" + "033014" + "Copie Commerçé" + "*030002" + "02" + "033004" + "NEXT" + "?"
+        assertEquals("001003108" + "010" + expectedDp.length.toString().padStart(3, '0') + expectedDp + "013003000", converted)
+    }
+
+    @Test
+    fun asciiFrameIsUnchangedByByteLengthConversion() {
+        assertEquals(frame.dropLast(1), TlvFraming.byteLengthsToCharLengths(frame.dropLast(1)))
+    }
+
+    @Test
+    fun ingenicoReplyEndIsFoundOnByteLengths() {
+        val dp = "*030002" + "01" + "033016" + "Copie Commerçé" + "?"
+        val bytes = ("001003101" + "010" + dp.toByteArray(Charsets.UTF_8).size.toString().padStart(3, '0') + dp + "013003000!")
+            .toByteArray(Charsets.UTF_8)
+        assertTrue(TlvFraming.isReplyEnd(bytes, bytes.size, Charsets.ISO_8859_1))
+    }
 }

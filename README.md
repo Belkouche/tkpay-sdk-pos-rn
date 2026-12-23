@@ -22,7 +22,7 @@ It implements the NapsPay ECR TLV protocol v2.0 as run by NapsPay v5.4.4, on iOS
 3. [Quickstart](#quickstart)
 4. [How a payment works](#how-a-payment-works)
 5. [How a void works](#how-a-void-works)
-6. [Other operations](#other-operations)
+6. [Other operations](#other-operations) · [USB (Android)](#usb-android)
 7. [Receipts](#receipts)
 8. [Card number masking](#card-number-masking)
 9. [Response codes](#response-codes)
@@ -36,21 +36,22 @@ It implements the NapsPay ECR TLV protocol v2.0 as run by NapsPay v5.4.4, on iOS
 
 ## Supported terminals and connections
 
-The SDK connects to the terminal over **TCP/IP (Wi‑Fi), port 4444**. The NapsPay app on the
-terminal listens on that port; your phone or tablet must be on the same network.
+The SDK connects to the terminal over **TCP/IP (Wi‑Fi), port 4444**, on Android and iOS: the
+NapsPay app on the terminal listens on that port, and your phone or tablet must be on the same
+network. On **Android** it can also use a **USB cable** (USB host / OTG): see [USB (Android)](#usb-android).
 
 | Terminal (spec §2) | Connections the terminal offers | Supported by this SDK |
 |---|---|---|
-| Sunmi P2 | Wi‑Fi TCP 4444, USB | Wi‑Fi TCP |
-| Sunmi P3 | Wi‑Fi TCP 4444, USB | Wi‑Fi TCP |
-| Sunmi P2 Smart PAD | Wi‑Fi TCP 4444, USB | Wi‑Fi TCP |
-| Ingenico Self 5000 | USB only | No |
-| Ingenico Lane 3600 | USB only | No |
+| Sunmi P2 | Wi‑Fi TCP 4444, USB | Wi‑Fi TCP; USB on Android |
+| Sunmi P3 | Wi‑Fi TCP 4444, USB | Wi‑Fi TCP; USB on Android (not tested) |
+| Sunmi P2 Smart PAD | Wi‑Fi TCP 4444, USB | Wi‑Fi TCP; USB on Android (not tested) |
+| Ingenico Self 5000 | USB only | USB on Android (not tested) |
+| Ingenico Lane 3600 | USB only | USB on Android |
 
-USB is not implemented in this SDK. For a USB link (including the Ingenico terminals), use
-the [C# SDK](https://github.com/Belkouche/tkpay-sdk-pos-naps-csharp), which has a USB serial transport.
+iOS has no USB serial access to these terminals: on iOS, Wi‑Fi only.
 
-Requirements: React Native 0.60+, iOS 12.0+, Android with the `INTERNET` permission.
+Requirements: React Native 0.60+, iOS 12.0+, Android with the `INTERNET` permission (USB:
+Android 5.0+ with USB host / OTG).
 
 ---
 
@@ -139,6 +140,15 @@ sequenceDiagram
 `result.success` is `true` only if **both** responses return CR `000`. A decline in TM 101 skips
 the confirmation. If the terminal refuses the confirmation (TM 102 with CR ≠ 000, for example
 `482` when it has auto-reversed), the result is a failure too.
+
+**Confirmation lost.** If the card is authorised (TM 101 CR `000`) but no usable TM 102 comes
+back (timeout, connection lost), the outcome is unknown and `processPayment()` returns it as
+**declined**, it does not throw: `success: false`, `responseCode: 'TIMEOUT'`, with `stan`,
+`maskedCardNumber` and `merchantReceipt` kept and no `customerReceipt`. The terminal normally
+reverses the sale itself. Don't mark the sale paid and don't ask for the card again before
+checking the terminal's last ticket (`printDuplicate`). An approved TM 101 without a STAN is
+declined the same way (`responseCode: 'INVALID_RESPONSE'`) and no confirmation is sent. Same
+behaviour as the Node and C# SDKs.
 
 **`PaymentResult`**
 
@@ -252,15 +262,15 @@ a transport error comes back as `success: false` with `responseCode: ''` and `er
 
 ### `networkTest`
 
-TM 009 is **not supported over TCP**, the only connection of this SDK. `networkTest()` sends
-nothing and returns `success: false` with `responseCode: 'UNSUPPORTED'`: the NapsPay app on
-Sunmi terminals does not implement TM 009 (it answers TM 101 with CR 902), and a test frame
-crashed the app on a Sunmi P2. The network test is for USB links (C# and Node SDKs). To check
-that the terminal is reachable, use `testConnection()`.
+TM 009 is sent only to an **Ingenico over USB**, and returns `success`, `responseCode` and
+`rttMs`. Over TCP, or to a Sunmi over USB, `networkTest()` sends nothing and returns
+`success: false` with `responseCode: 'UNSUPPORTED'`: the NapsPay app on Sunmi terminals does not
+implement TM 009 (it answers TM 101 with CR 902), and a test frame crashed the app on a Sunmi P2.
+To check that the terminal is reachable, use `testConnection()`.
 
 ```typescript
 const net = await client.networkTest('01', '00001');
-// { success: false, responseCode: 'UNSUPPORTED', error: 'Network test not supported over TCP (...)' }
+// TCP / Sunmi: { success: false, responseCode: 'UNSUPPORTED', error: 'Network test not supported over TCP or to a Sunmi (...)' }
 ```
 
 ### `referencing`
@@ -473,11 +483,11 @@ Codes you will meet most often:
 
 Timeouts under 1000 ms are raised to 1000 ms, with a console warning.
 
-**`processPayment()` throws** a `NapsError` (with `code` from `ErrorCode`) when there is no usable answer:
+**`processPayment()` throws** a `NapsError` (with `code` from `ErrorCode`) when there is no usable answer to the payment request (TM 001). Once the card is authorised it no longer throws: a lost confirmation is returned as declined (see [How a payment works](#how-a-payment-works)).
 
 | `error.code` | When |
 |---|---|
-| `INVALID_RESPONSE` | Request rejected before sending (amount ≤ 0, `registerId` not 2 characters, `cashierId` not 5), a response without CR or STAN, or a reply over 64 KB |
+| `INVALID_RESPONSE` | Request rejected before sending (amount ≤ 0, `registerId` not 2 characters, `cashierId` not 5), a TM 101 without CR, or a reply over 64 KB |
 | `TIMEOUT` | The native error message contains "timeout" |
 | `CONNECTION_FAILED` | The native error message contains "connect" or "connection" |
 | `UNKNOWN_ERROR` | Anything else. On Android a read timeout reports "Read timed out" and lands here. |
@@ -498,6 +508,47 @@ try {
   else throw e;
 }
 ```
+
+---
+
+## USB (Android)
+
+```typescript
+const client = new NapsPayClient({ transport: 'usb' }); // device and terminal found automatically
+const r = await client.processPayment({ amount: 150, registerId: '01', cashierId: '00001' });
+// … keep the same client for every sale; client.disconnect() when the till closes
+```
+
+- **Which terminal.** With `usbDevice` left on `'auto'` (the default), the SDK looks at the USB
+  devices when the port first opens, without sending anything: vendor id `0b00` is an Ingenico;
+  manufacturer "SUNMI" or vendor id `05c6` a Sunmi. With both plugged in it fails and sends
+  nothing: set `usbDevice` (`'ingenico'` | `'sunmi'`) and `usbDeviceName`. Set them too if the
+  device has another Qualcomm (`05c6`) USB device. With no terminal identified, the first serial
+  (CDC) device that is not a Sunmi is driven as an Ingenico. `NapsPayClient.listUsbDevices()`
+  lists what Android sees; `client.usbTerminal()` says which terminal was identified.
+- **Why it matters.** The two terminals are framed differently: a request to an Ingenico ends
+  with `!`, which may crash the payment app of a Sunmi. The Ingenico counts lengths in UTF-8
+  bytes; the native module converts them, so accented receipt text is read correctly.
+- **Permission.** The first time the port opens, Android asks the user to allow the app to use
+  the USB device. A refusal rejects with code `USB_PERMISSION_DENIED`. Nothing to declare in
+  your manifest (the SDK declares `android.hardware.usb.host` as optional).
+- **First operation ~32 s slower.** The Lane3600 holds back every answer until about 30 s after
+  the port opens, so the first frame waits until the port has been open 32 s. Between two
+  operations the SDK waits 3 s (0.5 s before a confirmation), while the terminal finishes
+  showing or printing. The same waits apply to the Sunmi, as in the runs on the live terminal.
+  **Create one client and keep it** for the life of the till: the port stays open between sales.
+- **After a timeout or an error** the port is closed, so a late reply is never read as the
+  answer to the next request; the next call reopens it (and waits the 32 s again).
+- **One operation at a time.** Don't start a payment while another operation is running.
+- The Sunmi's payment app listens on one link at a time: network or USB, not both.
+
+Options: `transport: 'usb'`, `usbDevice` (`'auto'`), `usbDeviceName`, `baudRate` (115200),
+plus `timeout`, `confirmationTimeout` and `protocolVersion` as over TCP.
+
+**Status.** The protocol rules (terminal identification, framing, waits, byte lengths) are those
+of the Node SDK 1.5.0 and the C# SDK 1.7.0, verified on a live Lane3600 and Sunmi P2 over USB from
+a computer. **The Android USB link itself has not yet run on a terminal.** It is a CDC-ACM driver
+on the Android USB host API, with no third-party library.
 
 ---
 
