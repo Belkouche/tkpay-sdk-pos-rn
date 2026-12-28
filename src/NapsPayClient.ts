@@ -16,6 +16,7 @@ import {
   type ResetResult,
   type ReferencingResult,
   type TotalsResult,
+  type UsbDeviceInfo,
   TLV_TAGS,
   TIDE,
   MESSAGE_TYPES,
@@ -33,11 +34,13 @@ import {
   buildResetRequest,
   buildReferencingRequest,
   buildTotalsRequest,
+  buildNetworkTestRequest,
   parseTlv,
   parseReceipt,
   maskCardNumber,
   describeResponseCode,
 } from './TlvProtocol';
+import { TcpLink, UsbLink, type TerminalLink } from './usb';
 
 // Declare React Native types for build time
 declare const require: (module: string) => any;
@@ -73,22 +76,35 @@ function getNativeModule(): any {
   return NapsPayNative;
 }
 
+/** The native module, for USB: Android only. */
+function getUsbModule(): any {
+  const native = getNativeModule();
+  if (typeof native.usbListDevices !== 'function') {
+    throw new Error('USB is supported on Android only (this platform has no USB serial access to the terminal)');
+  }
+  return native;
+}
+
 /**
  * Default configuration values
  */
-const DEFAULT_CONFIG: Required<Omit<NapsConfig, 'host'>> = {
+const DEFAULT_CONFIG = {
   port: 4444,
   timeout: 120000,
   confirmationTimeout: 40000,
   protocolVersion: ProtocolVersion.V2,
+  baudRate: 115200,
 };
+
+type ResolvedConfig = NapsConfig & typeof DEFAULT_CONFIG;
 
 /**
  * NAPS Pay Client
  */
 export class NapsPayClient {
-  private config: Required<NapsConfig>;
+  private config: ResolvedConfig;
   private sequenceCounter: number = 1;
+  private readonly link: TerminalLink;
 
   constructor(config: NapsConfig) {
     const minTimeout = 1000; // 1 second
@@ -115,6 +131,38 @@ export class NapsPayClient {
       timeout,
       confirmationTimeout,
     };
+
+    if (config.transport === 'usb') {
+      this.link = new UsbLink(getUsbModule, {
+        terminal: config.usbDevice ?? 'auto',
+        deviceName: config.usbDeviceName,
+        baudRate: this.config.baudRate,
+        terminator: this.config.protocolVersion === ProtocolVersion.V1 ? '?' : '!',
+      });
+    } else {
+      if (!config.host) throw new Error("NapsConfig.host is required with transport 'tcp'");
+      this.link = new TcpLink(getNativeModule, config.host, this.config.port);
+    }
+  }
+
+  /**
+   * USB devices Android sees (Android only), to pick `usbDeviceName` by hand. Lists, opens nothing.
+   */
+  static async listUsbDevices(): Promise<UsbDeviceInfo[]> {
+    return getUsbModule().usbListDevices();
+  }
+
+  /**
+   * USB: the terminal on the cable, identified from the USB devices (opens nothing, sends
+   * nothing). TCP: undefined.
+   */
+  async usbTerminal(): Promise<'ingenico' | 'sunmi' | undefined> {
+    return this.link instanceof UsbLink ? this.link.resolve() : undefined;
+  }
+
+  /** Close the USB port (TCP: nothing to do). Call it when the till closes, not between sales. */
+  disconnect(): void {
+    this.link.close();
   }
 
   /**
@@ -136,12 +184,7 @@ export class NapsPayClient {
       const paymentTlv = buildPaymentRequest(request.amount, ncai, sequence);
 
       // Phase 1: Send payment request
-      const paymentResponse = await getNativeModule().sendPaymentRequest(
-        this.config.host,
-        this.config.port,
-        paymentTlv,
-        this.config.timeout
-      );
+      const paymentResponse = await this.link.request(paymentTlv, this.config.timeout);
 
       const paymentFields = parseTlv(paymentResponse);
 
@@ -155,10 +198,10 @@ export class NapsPayClient {
         return this.buildFailedResult(responseCode, paymentFields);
       }
 
-      // Get STAN for confirmation
+      // Approved but no STAN: no confirmation can be sent, so the terminal reverses the sale.
       const stan = paymentFields[TLV_TAGS.STAN];
       if (!stan) {
-        throw NapsError.invalidResponse('Missing STAN');
+        return this.unconfirmedResult(paymentFields, 'INVALID_RESPONSE', 'Approved without a STAN: not confirmed');
       }
 
       // Build confirmation TLV (v2 §4.2): echo MT/DE + NCAR + DAEX from the
@@ -170,10 +213,20 @@ export class NapsPayClient {
       });
 
       // Phase 2: Send confirmation (on same connection)
-      const confirmResponse = await getNativeModule().sendConfirmation(
-        confirmTlv,
-        this.config.confirmationTimeout
-      );
+      let confirmResponse: string;
+      try {
+        confirmResponse = await this.link.confirm(confirmTlv, this.config.confirmationTimeout);
+      } catch (error: unknown) {
+        // No usable TM 102 (timeout or connection lost): the outcome is unknown. Reported as declined, never as an approval,
+        // with the STAN, masked card and merchant copy kept so the terminal's last ticket can
+        // be checked. The terminal normally reverses the sale itself.
+        const detail = error instanceof Error ? error.message : String(error);
+        return this.unconfirmedResult(
+          paymentFields,
+          'TIMEOUT',
+          `Confirmation not received (${detail}): result unknown, check the terminal's last ticket`
+        );
+      }
 
       const confirmFields = parseTlv(confirmResponse);
 
@@ -238,6 +291,8 @@ export class NapsPayClient {
    */
   async testConnection(): Promise<boolean> {
     try {
+      // USB: true when the terminal is found among the USB devices (nothing is sent)
+      if (this.link instanceof UsbLink) return (await this.link.resolve()) !== undefined;
       return await getNativeModule().testConnection(
         this.config.host,
         this.config.port,
@@ -249,26 +304,45 @@ export class NapsPayClient {
   }
 
   /**
-   * Network test (TM=009) — not supported over TCP, the only transport of this SDK.
+   * Network test (TM=009) — Ingenico over USB only.
    *
-   * Sends nothing and returns `success: false` with `responseCode: 'UNSUPPORTED'`.
-   * The NapsPay app on Sunmi terminals does not implement TM=009 (it answers TM=101
-   * with CR=902), and a test frame crashed the app on a Sunmi P2. Use
-   * testConnection() to check that the terminal is reachable.
+   * Over TCP, or to a Sunmi over USB, it sends nothing and returns `success: false` with
+   * `responseCode: 'UNSUPPORTED'`: the NapsPay app on Sunmi terminals does not implement
+   * TM=009 (it answers TM=101 with CR=902), and a test frame crashed the app on a Sunmi P2.
+   * Use testConnection() to check that the terminal is reachable.
    *
    * @param registerId Register ID (2 digits)
    * @param cashierId  Cashier ID (5 digits)
    */
   async networkTest(
-    _registerId: string,
-    _cashierId: string
+    registerId: string,
+    cashierId: string
   ): Promise<NetworkTestResult> {
-    return {
-      success: false,
-      responseCode: 'UNSUPPORTED',
-      error:
-        "Network test not supported over TCP (the terminal's payment app does not implement TM 009)",
-    };
+    try {
+      if (!(this.link instanceof UsbLink) || (await this.link.resolve()) !== 'ingenico') {
+        return {
+          success: false,
+          responseCode: 'UNSUPPORTED',
+          error:
+            "Network test not supported over TCP or to a Sunmi (the terminal's payment app does not implement TM 009)",
+        };
+      }
+      const started = Date.now();
+      const raw = await this.link.request(
+        buildNetworkTestRequest(registerId + cashierId, this.generateSequence()),
+        this.config.timeout
+      );
+      const responseCode = parseTlv(raw)[TLV_TAGS.CR] ?? '';
+      return {
+        success: responseCode === '000',
+        responseCode,
+        rttMs: Date.now() - started,
+        error: responseCode === '000' ? undefined : `Network test failed with code: ${responseCode}`,
+      };
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      return { success: false, responseCode: '', error: message };
+    }
   }
 
   /**
@@ -304,12 +378,7 @@ export class NapsPayClient {
 
     try {
       // Phase 1: send TM=003, keep connection open — terminal replies MT=103 immediately
-      const raw1 = await getNativeModule().sendPaymentRequest(
-        this.config.host,
-        this.config.port,
-        tlv,
-        this.config.timeout
-      );
+      const raw1 = await this.link.request(tlv, this.config.timeout);
 
       const fields1 = parseTlv(raw1);
       const mt1 = fields1[TLV_TAGS.TM] ?? '';
@@ -347,10 +416,7 @@ export class NapsPayClient {
       );
       let raw2: string;
       try {
-        raw2 = await getNativeModule().sendConfirmation(
-          confirmTlv,
-          this.config.confirmationTimeout
-        );
+        raw2 = await this.link.confirm(confirmTlv, this.config.confirmationTimeout);
       } catch (error: unknown) {
         // MT=103 only means the transaction was found; TM=004 executes the reversal
         // (spec §4.3/§4.4). No MT=104 → outcome unknown: fail closed, flag for verification.
@@ -392,12 +458,7 @@ export class NapsPayClient {
     const tlv = buildDuplicateRequest(ncai, stan, this.generateSequence());
 
     try {
-      const raw = await getNativeModule().sendPaymentRequest(
-        this.config.host,
-        this.config.port,
-        tlv,
-        this.config.timeout
-      );
+      const raw = await this.link.request(tlv, this.config.timeout);
 
       const fields = parseTlv(raw);
       const responseCode = fields[TLV_TAGS.CR] ?? '';
@@ -437,12 +498,7 @@ export class NapsPayClient {
     const tlv = buildResetRequest(ncai, this.generateSequence());
 
     try {
-      const raw = await getNativeModule().sendPaymentRequest(
-        this.config.host,
-        this.config.port,
-        tlv,
-        this.config.timeout
-      );
+      const raw = await this.link.request(tlv, this.config.timeout);
 
       const fields = parseTlv(raw);
       const responseCode = fields[TLV_TAGS.CR] ?? '';
@@ -480,12 +536,7 @@ export class NapsPayClient {
     const tlv = buildReferencingRequest(ncai, this.generateSequence(), tide);
 
     try {
-      const raw = await getNativeModule().sendPaymentRequest(
-        this.config.host,
-        this.config.port,
-        tlv,
-        this.config.timeout
-      );
+      const raw = await this.link.request(tlv, this.config.timeout);
 
       const fields = parseTlv(raw);
       const responseCode = fields[TLV_TAGS.CR] ?? '';
@@ -526,12 +577,7 @@ export class NapsPayClient {
     const tlv = buildTotalsRequest(ncai, this.generateSequence());
 
     try {
-      const raw = await getNativeModule().sendPaymentRequest(
-        this.config.host,
-        this.config.port,
-        tlv,
-        this.config.timeout
-      );
+      const raw = await this.link.request(tlv, this.config.timeout);
 
       const fields = parseTlv(raw);
       const responseCode = fields[TLV_TAGS.CR] ?? '';
@@ -661,6 +707,19 @@ export class NapsPayClient {
           ? `Cancellation unconfirmed (code: ${cr}) — verify by STAN`
           : `Cancellation failed with code: ${cr}`,
     };
+  }
+
+  /**
+   * An authorised payment (TM 101 CR 000) that was not confirmed: declined, with what TM 101
+   * carried (STAN, masked card, merchant copy) so the terminal's last ticket can be checked.
+   */
+  private unconfirmedResult(
+    paymentFields: Record<string, string>,
+    responseCode: string,
+    error: string
+  ): PaymentResult {
+    const approved = this.buildSuccessResult(paymentFields, paymentFields);
+    return { ...approved, success: false, responseCode, customerReceipt: undefined, error };
   }
 
   /**

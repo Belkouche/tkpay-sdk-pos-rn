@@ -190,6 +190,43 @@ test('processPayment: TM102 refusal (CR != 000) is not an approval', async () =>
   assert.ok(result.merchantReceipt.lines.some((l) => l.text === 'ANNULEE'));
 });
 
+for (const [name, failure] of [
+  ['timeout (Android)', new Error('Read timed out')],
+  ['connection lost', new Error('Connection reset')],
+]) {
+  test(`processPayment: no TM102 (${name}) is declined, not approved, and keeps the STAN`, async () => {
+    reset();
+    nativeResponses = [
+      buildField('001', '101') + buildField('013', '000') + buildField('008', '000045') +
+        buildField('007', '516794******3315') + buildField('010', dp('Copie Commercant')),
+      failure,
+    ];
+    const client = new NapsPayClient({ host: '127.0.0.1' });
+    const result = await client.processPayment({ amount: 1, registerId: '01', cashierId: '00001' });
+
+    assert.equal(result.success, false);
+    assert.equal(result.responseCode, 'TIMEOUT');
+    assert.equal(result.stan, '000045');
+    assert.equal(result.maskedCardNumber, '516794******3315');
+    assert.ok(result.merchantReceipt.lines.some((l) => l.text === 'Copie Commercant'));
+    assert.equal(result.customerReceipt, undefined);
+    assert.match(result.error, /result unknown/);
+  });
+}
+
+test('processPayment: approved without a STAN is declined and not confirmed', async () => {
+  reset();
+  nativeResponses = [
+    buildField('001', '101') + buildField('013', '000') + buildField('007', '516794******3315'),
+  ];
+  const client = new NapsPayClient({ host: '127.0.0.1' });
+  const result = await client.processPayment({ amount: 1, registerId: '01', cashierId: '00001' });
+
+  assert.equal(result.success, false);
+  assert.equal(result.responseCode, 'INVALID_RESPONSE');
+  assert.equal(nativeCalls.length, 1, 'no confirmation sent');
+});
+
 /** TM 103 (void performed) and TM 104 (void confirmation) replies. */
 const voidResponse = (cr = '000') =>
   buildField('001', '103') + buildField('013', cr) + buildField('002', '000000000150') +

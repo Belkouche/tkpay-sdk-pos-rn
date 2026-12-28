@@ -4,5 +4,7 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- USB transport (Android USB host / OTG); optional, so devices without it can install the app. -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
 </manifest>

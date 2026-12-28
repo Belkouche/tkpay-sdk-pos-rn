@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.1] - 2026-12-23
+
+### Fixed
+- **USB (Android): a terminal unplugged and plugged back in is found again.** Android gives a
+  replugged USB device a new name. The SDK kept the old one, so every later operation failed
+  until the app restarted. After an error or `disconnect()` it now lists the USB devices again
+  and identifies the terminal anew. Unit-tested; not yet run on a terminal.
+
+## [1.8.0] - 2026-12-21
+
+Parity with the Node SDK 1.5.0: lost confirmation declined, and USB on Android.
+
+### Changed
+- **A lost payment confirmation is returned as declined, not thrown.** When TM 101 approves the card but no usable TM 102 comes back (timeout, connection lost), `processPayment()` returns `success: false`, `responseCode: 'TIMEOUT'`, with the STAN, masked card number and merchant receipt kept so the terminal's last ticket can be checked, and no customer receipt. It used to throw a `NapsError`, losing the STAN. Any native error during the confirmation counts, not only a timeout: a connection lost after the card was authorised leaves the outcome just as unknown. Same behaviour as the Node SDK (1.3.1) and the C# SDK.
+- **An approved TM 101 without a STAN is declined** (`responseCode: 'INVALID_RESPONSE'`) and no confirmation is sent. It used to throw.
+
+### Added
+- **USB on Android** (`transport: 'usb'`): a Sunmi P2 or an Ingenico Lane3600 on a USB cable (USB host / OTG), with the rules of the Node SDK 1.5.0 and the C# SDK 1.7.0:
+  - `usbDevice: 'auto'` (default) identifies the terminal from the USB devices, sending nothing: vendor id `0b00` = Ingenico; manufacturer "SUNMI" or vendor id `05c6` = Sunmi. Both plugged in: error naming both, nothing sent. No terminal identified: the first serial (CDC) device that is not a Sunmi, driven as an Ingenico. A `usbDeviceName` not identified as a Sunmi is driven as an Ingenico. `'ingenico'` / `'sunmi'` force it.
+  - Ingenico: requests end with the protocol terminator (`!` v2); replies read byte for byte and their UTF-8 byte lengths converted to character lengths (`TlvFraming.byteLengthsToCharLengths`). Sunmi: no terminator (a `!` may crash its payment app), replies read as UTF-8.
+  - The first frame waits until the port has been open 32 s; a new operation waits 3 s after the last reply, a confirmation 0.5 s. The port stays open between operations and is closed after any error.
+  - `networkTest()` sends TM 009 to an Ingenico over USB; still `UNSUPPORTED` over TCP and to a Sunmi.
+  - `testConnection()` over USB: true when the terminal is found among the USB devices.
+  - New: `NapsPayClient.listUsbDevices()`, `client.usbTerminal()`, `client.disconnect()`, `resolveUsbTarget()` (pure), `INGENICO_VENDOR_ID`, `SUNMI_VENDOR_ID`, types `UsbDeviceInfo`, `UsbTerminal`, `IdentifiedTerminal`. `NapsConfig.host` is now optional (required with `transport: 'tcp'`, the default).
+  - Native: `UsbSerial.kt`, a CDC-ACM driver on the Android USB host API (no third-party library), with the USB permission request. iOS: no USB (no USB serial access to these terminals); `transport: 'usb'` fails with a clear error.
+  - **Not yet run on a terminal.** Unit-tested (JS with a scripted native module, Kotlin for the byte-length conversion); the Android library builds.
+
 ## [1.7.0] - 2026-11-14
 
 Port of the fixes verified live with the Node and C# SDKs on an Ingenico Lane3600 (USB) and a
